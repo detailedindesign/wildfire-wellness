@@ -34,4 +34,4 @@ Do not add clinical records, clinical-system connectivity, treatment workflows, 
 
 This repository is licensed under Apache-2.0 and provided on an "AS IS" basis. Its contributors make no warranty or representation beyond the license. Downstream users determine their own use, deployment, hardware compatibility, privacy, security, and applicable obligations. These notices do not claim to transfer, waive, or eliminate legal responsibility where law does not permit it.
 
-"Wildfire Wellness" is a working project name pending independent trademark and confusion review. No public publishing, domain selection, or branding decision should rely on this name until that review is complete.
+The release owner is responsible for any name, confusion, domain, and branding review required before public publishing.

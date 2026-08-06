@@ -4,7 +4,7 @@ This record preserves the pre-rebuild inventory before removal of the legacy run
 
 | Item | Recorded value |
 | --- | --- |
-| Source root | `wildfiretherapy-main/wildfiretherapy-main` |
+| Source root | Pre-rebuild unpacked archive |
 | Baseline file count | 138 |
 | Baseline bytes | 3,155,369 |
 | Tree-hash method | SHA-256 of sorted `file-sha256  relative-path` lines |
@@ -32,8 +32,8 @@ The baseline did not contain a Git history, a license, live credentials, or prod
 
 The controlled cleanup environment did not permit deletion of binary files. Two legacy artifacts remain outside the Rust workspace and are not referenced by the package:
 
-- `app/__pycache__/main.cpython-312.pyc`
-- `wildfiretherapy.png`
+- Cached bytecode artifact beneath the ignored legacy application directory
+- Ignored root image artifact
 
 Remove these two files manually before publishing. They are ignored by the local Git baseline and explicitly excluded from the rebuilt runtime; the Python cache is not an independently runnable application.
 

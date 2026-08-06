@@ -42,6 +42,18 @@ jobs:
         run: cargo test --workspace --locked
       - name: Verify Cargo packages
         run: cargo package --workspace --allow-dirty --no-verify
+      - name: Require public repository metadata
+        if: inputs.publish
+        shell: bash
+        run: |
+          set -euo pipefail
+          for field in repository homepage; do
+            value="$(sed -n "s/^${field} = \"\(.*\)\"/\1/p" Cargo.toml | head -n 1)"
+            if [[ -z "$value" || "$value" == *example.invalid* ]]; then
+              echo "Set a real ${field} URL in Cargo.toml before public publishing." >&2
+              exit 1
+            fi
+          done
       - name: Install advisory and policy tools
         uses: taiki-e/install-action@91ddec75689c4c78665b598d188dc821c5a43e5c # v2
         with:
