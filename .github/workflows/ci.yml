@@ -1,0 +1,176 @@
+name: Quality and security
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+# Do not grant write scopes to pull-request validation.
+permissions:
+  contents: read
+
+concurrency:
+  group: quality-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  claim-boundary:
+    name: Claim-boundary policy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Verify product-facing claim and capability boundaries
+        run: bash scripts/verify_claim_boundary.sh
+
+  rust:
+    name: Rust quality
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772
+        with:
+          toolchain: 1.96.0
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c # v2
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Lint workspace
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Test workspace
+        run: cargo test --workspace --locked
+      - name: Verify Cargo packages
+        run: cargo package --workspace --allow-dirty --no-verify
+
+  native-build:
+    name: Native build (${{ matrix.platform }})
+    needs: [claim-boundary, rust]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            platform: linux
+          - os: windows-latest
+            platform: windows
+          - os: macos-latest
+            platform: macos
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772
+        with:
+          toolchain: 1.96.0
+      - uses: Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c # v2
+      - name: Build native release binaries
+        run: cargo build --workspace --locked --release
+      - name: Verify public-boundary policy on Unix
+        if: runner.os != 'Windows'
+        shell: bash
+        run: bash scripts/verify_claim_boundary.sh
+      - name: Verify public-boundary policy on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./scripts/verify_claim_boundary.ps1
+      - name: Test accessibility, import boundary, export/deletion, and clean storage
+        run: cargo test --workspace --locked
+      - name: Native clean-start smoke on Unix
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          rm -f native-smoke.db native-smoke.db-shm native-smoke.db-wal
+          ./target/release/wildfire-wellness-admin --database-url 'sqlite://native-smoke.db?mode=rwc' check
+      - name: Native server smoke on Unix
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./target/release/wildfire-wellness-server --database-url 'sqlite://native-server-smoke.db?mode=rwc' --bind 127.0.0.1:3188 > server-smoke.log 2>&1 &
+          server_pid=$!
+          trap 'kill "$server_pid" 2>/dev/null || true; wait "$server_pid" 2>/dev/null || true' EXIT
+          for attempt in {1..20}; do
+            curl --fail --silent http://127.0.0.1:3188/health && break
+            sleep 1
+          done
+          curl --fail --silent http://127.0.0.1:3188/ | grep -F 'Wildfire Wellness - General Wellness Software Package'
+      - name: Native clean-start smoke on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Remove-Item -LiteralPath native-smoke.db, native-smoke.db-shm, native-smoke.db-wal -Force -ErrorAction Ignore
+          .\target\release\wildfire-wellness-admin.exe --database-url 'sqlite://native-smoke.db?mode=rwc' check
+      - name: Native server smoke on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $server = Start-Process -FilePath '.\target\release\wildfire-wellness-server.exe' -ArgumentList '--database-url', 'sqlite://native-server-smoke.db?mode=rwc', '--bind', '127.0.0.1:3188' -WindowStyle Hidden -PassThru
+          try {
+            for ($attempt = 0; $attempt -lt 20; $attempt++) {
+              try {
+                $health = Invoke-RestMethod -Uri 'http://127.0.0.1:3188/health' -TimeoutSec 2
+                if ($health.status -eq 'ok') { break }
+              } catch { Start-Sleep -Seconds 1 }
+            }
+            if ($health.status -ne 'ok') { throw 'Native server did not become ready.' }
+            $page = Invoke-WebRequest -Uri 'http://127.0.0.1:3188/' -UseBasicParsing
+            if ($page.Content -notmatch 'Wildfire Wellness - General Wellness Software Package') { throw 'Native server did not render the package label.' }
+          } finally {
+            Stop-Process -Id $server.Id -Force -ErrorAction SilentlyContinue
+          }
+
+  dependency-security:
+    name: Dependency security and license policy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772
+        with:
+          toolchain: 1.96.0
+      - uses: Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c # v2
+        with:
+          key: dependency-security
+      - name: Install advisory and policy tools
+        uses: taiki-e/install-action@91ddec75689c4c78665b598d188dc821c5a43e5c # v2
+        with:
+          tool: cargo-audit,cargo-deny
+      - name: Audit known Rust vulnerabilities
+        run: cargo audit --deny warnings
+      - name: Enforce dependency source and license policy
+        run: cargo deny check advisories bans licenses sources
+
+  secret-scan:
+    name: Secret scan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version: "1.24.x"
+      - name: Install gitleaks
+        env:
+          GOBIN: ${{ runner.temp }}/gitleaks-bin
+        run: |
+          go install github.com/gitleaks/gitleaks/v8@v8.30.1
+          echo "$GOBIN" >> "$GITHUB_PATH"
+      - name: Scan repository history and working tree
+        run: gitleaks git --redact --no-banner --log-opts="--all"
+
+  sbom:
+    name: Software bill of materials
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Generate SPDX SBOM from the workspace
+        uses: anchore/sbom-action@e22c389904149dbc22b58101806040fa8d37a610 # v0
+        with:
+          path: .
+          format: spdx-json
+          output-file: wildfire-wellness.sbom.spdx.json
+          artifact-name: wildfire-wellness-sbom
+          dependency-snapshot: false
+          upload-release-assets: false

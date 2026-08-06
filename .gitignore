@@ -1,0 +1,24 @@
+# Rust build outputs
+/target/
+
+# Local data and configuration
+*.db
+*.db-shm
+*.db-wal
+.env
+
+# Editor and operating-system state
+.idea/
+.vscode/
+*.swp
+Thumbs.db
+.DS_Store
+
+# Release outputs and security tool state
+/dist/
+/sbom/
+.trivy/
+
+# Legacy binary residue documented in docs/LEGACY_SNAPSHOT.md
+/app/__pycache__/
+/wildfiretherapy.png

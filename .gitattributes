@@ -2,4 +2,3 @@
 *.ps1 text eol=crlf
 *.png binary
 *.pyc binary
-

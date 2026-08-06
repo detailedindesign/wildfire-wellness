@@ -1,0 +1,229 @@
+name: Native release
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: "Publish a GitHub release after name review approval"
+        required: true
+        default: false
+        type: boolean
+      tag:
+        description: "Release tag to publish when publish is true"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    name: Release verification
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772
+        with:
+          toolchain: 1.96.0
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c # v2
+        with:
+          key: release-verification
+      - name: Verify product-facing claim and capability boundaries
+        run: bash scripts/verify_claim_boundary.sh
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Lint workspace
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Test workspace
+        run: cargo test --workspace --locked
+      - name: Verify Cargo packages
+        run: cargo package --workspace --allow-dirty --no-verify
+      - name: Install advisory and policy tools
+        uses: taiki-e/install-action@91ddec75689c4c78665b598d188dc821c5a43e5c # v2
+        with:
+          tool: cargo-audit,cargo-deny
+      - name: Audit known Rust vulnerabilities
+        run: cargo audit --deny warnings
+      - name: Enforce dependency source and license policy
+        run: cargo deny check advisories bans licenses sources
+
+  build:
+    name: Package (${{ matrix.platform }})
+    needs: verify
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            platform: linux
+          - os: windows-latest
+            platform: windows
+          - os: macos-latest
+            platform: macos
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772
+        with:
+          toolchain: 1.96.0
+      - uses: Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c # v2
+        with:
+          key: release-${{ matrix.platform }}
+      - name: Build native release binaries
+        run: cargo build --workspace --locked --release
+      - name: Package Unix executables
+        if: runner.os != 'Windows'
+        id: package-unix
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist/package
+          while IFS= read -r -d '' binary; do
+            cp "$binary" dist/package/
+          done < <(find target/release -maxdepth 1 -type f -perm -111 -print0)
+          mkdir -p dist/package/docs
+          cp LICENSE NOTICE README.md SECURITY.md dist/package/
+          cp docs/PRODUCT_BOUNDARY.md dist/package/docs/
+
+          if ! find dist/package -maxdepth 1 -type f -print -quit | grep -q .; then
+            echo "No native executable was produced in target/release." >&2
+            exit 1
+          fi
+
+          archive="dist/wildfire-wellness-${{ matrix.platform }}.tar.gz"
+          tar -C dist/package -czf "$archive" .
+          sha256sum "$archive" > dist/SHA256SUMS
+          echo "archive=$archive" >> "$GITHUB_OUTPUT"
+      - name: Package Windows executables
+        if: runner.os == 'Windows'
+        id: package-windows
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path 'dist/package' | Out-Null
+          New-Item -ItemType Directory -Force -Path 'dist/package/docs' | Out-Null
+          $executables = Get-ChildItem -LiteralPath 'target/release' -File -Filter '*.exe'
+          if ($executables.Count -eq 0) {
+            throw 'No native executable was produced in target/release.'
+          }
+          $executables | Copy-Item -Destination 'dist/package'
+          Copy-Item -LiteralPath 'LICENSE', 'NOTICE', 'README.md', 'SECURITY.md' -Destination 'dist/package'
+          Copy-Item -LiteralPath 'docs/PRODUCT_BOUNDARY.md' -Destination 'dist/package/docs'
+          $archive = 'dist/wildfire-wellness-windows.zip'
+          Compress-Archive -Path 'dist/package/*' -DestinationPath $archive -Force
+          $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $archive).Hash.ToLowerInvariant()
+          "$hash  $(Split-Path -Leaf $archive)" | Set-Content -NoNewline -Encoding utf8 'dist/SHA256SUMS'
+          "archive=$archive" >> $env:GITHUB_OUTPUT
+      - name: Select package path
+        id: package
+        shell: bash
+        run: |
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            echo "archive=${{ steps.package-windows.outputs.archive }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "archive=${{ steps.package-unix.outputs.archive }}" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Verify packaged native administrator on Unix
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          rm -rf dist/smoke
+          mkdir -p dist/smoke
+          tar -xzf '${{ steps.package.outputs.archive }}' -C dist/smoke
+          test -f dist/smoke/LICENSE
+          test -f dist/smoke/NOTICE
+          test -f dist/smoke/docs/PRODUCT_BOUNDARY.md
+          ./dist/smoke/wildfire-wellness-admin --database-url 'sqlite://dist/release-smoke.db?mode=rwc' check
+          ./dist/smoke/wildfire-wellness-server --database-url 'sqlite://dist/release-server-smoke.db?mode=rwc' --bind 127.0.0.1:3189 > dist/server-smoke.log 2>&1 &
+          server_pid=$!
+          trap 'kill "$server_pid" 2>/dev/null || true; wait "$server_pid" 2>/dev/null || true' EXIT
+          for attempt in {1..20}; do
+            curl --fail --silent http://127.0.0.1:3189/health && break
+            sleep 1
+          done
+          curl --fail --silent http://127.0.0.1:3189/ | grep -F 'Wildfire Wellness - General Wellness Software Package'
+      - name: Verify packaged native administrator on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Remove-Item -LiteralPath dist/smoke, dist/release-smoke.db, dist/release-smoke.db-shm, dist/release-smoke.db-wal -Recurse -Force -ErrorAction Ignore
+          Expand-Archive -LiteralPath '${{ steps.package.outputs.archive }}' -DestinationPath dist/smoke -Force
+          if (-not (Test-Path 'dist/smoke/LICENSE') -or -not (Test-Path 'dist/smoke/NOTICE') -or -not (Test-Path 'dist/smoke/docs/PRODUCT_BOUNDARY.md')) { throw 'Package notices are missing.' }
+          .\dist\smoke\wildfire-wellness-admin.exe --database-url 'sqlite://dist/release-smoke.db?mode=rwc' check
+          $server = Start-Process -FilePath '.\dist\smoke\wildfire-wellness-server.exe' -ArgumentList '--database-url', 'sqlite://dist/release-server-smoke.db?mode=rwc', '--bind', '127.0.0.1:3189' -WindowStyle Hidden -PassThru
+          try {
+            for ($attempt = 0; $attempt -lt 20; $attempt++) {
+              try {
+                $health = Invoke-RestMethod -Uri 'http://127.0.0.1:3189/health' -TimeoutSec 2
+                if ($health.status -eq 'ok') { break }
+              } catch { Start-Sleep -Seconds 1 }
+            }
+            if ($health.status -ne 'ok') { throw 'Packaged server did not become ready.' }
+            $page = Invoke-WebRequest -Uri 'http://127.0.0.1:3189/' -UseBasicParsing
+            if ($page.Content -notmatch 'Wildfire Wellness - General Wellness Software Package') { throw 'Packaged server did not render the package label.' }
+          } finally {
+            Stop-Process -Id $server.Id -Force -ErrorAction SilentlyContinue
+          }
+      - name: Create signed build provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        with:
+          subject-path: ${{ steps.package.outputs.archive }}
+      - name: Upload native package
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: wildfire-wellness-${{ matrix.platform }}
+          path: |
+            ${{ steps.package.outputs.archive }}
+            dist/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 14
+
+  sbom:
+    name: Release SBOM
+    needs: verify
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Generate SPDX SBOM from the release source
+        uses: anchore/sbom-action@e22c389904149dbc22b58101806040fa8d37a610 # v0
+        with:
+          path: .
+          format: spdx-json
+          output-file: wildfire-wellness.sbom.spdx.json
+          artifact-name: wildfire-wellness-release-sbom
+          upload-artifact: false
+          upload-release-assets: false
+      - name: Upload release SBOM
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: wildfire-wellness-release-sbom
+          path: wildfire-wellness.sbom.spdx.json
+          if-no-files-found: error
+          retention-days: 14
+
+  publish:
+    name: Publish GitHub release
+    needs: [build, sbom]
+    if: inputs.publish && inputs.tag != '' && vars.WILDFIRE_WELLNESS_PUBLIC_RELEASE_APPROVED == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download release assets
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: release-assets
+      - name: Publish attested native packages and SBOM
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+        with:
+          tag_name: ${{ inputs.tag }}
+          generate_release_notes: true
+          files: release-assets/**/*
