@@ -92,3 +92,30 @@ fn public_label_and_no_claim_statement_are_wired_into_release_surfaces() {
     assert!(interface.contains("PRODUCT_RELEASE_LABEL"));
     assert!(interface.contains("NO_CLAIM_STATEMENT"));
 }
+
+#[test]
+fn public_release_material_uses_only_the_current_product_name() {
+    let root = project_root();
+    let legacy_compact_name = ["wildfire", "therapy"].concat();
+    let legacy_spaced_name = ["wildfire", " ", "therapy"].concat();
+    for path in [
+        "README.md",
+        "Cargo.toml",
+        "docs/INSTALL.md",
+        "docs/RELEASE.md",
+        "crates/wellness-web/src/lib.rs",
+        "public/assets/styles.css",
+    ] {
+        let contents = fs::read_to_string(root.join(path))
+            .expect("public release material")
+            .to_lowercase();
+        assert!(
+            !contents.contains(&legacy_compact_name),
+            "legacy name in {path}"
+        );
+        assert!(
+            !contents.contains(&legacy_spaced_name),
+            "legacy name in {path}"
+        );
+    }
+}

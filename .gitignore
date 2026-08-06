@@ -20,5 +20,5 @@ Thumbs.db
 .trivy/
 
 # Legacy binary residue documented in docs/LEGACY_SNAPSHOT.md
-/app/__pycache__/
-/wildfiretherapy.png
+/app/
+/*.png

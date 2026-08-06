@@ -24,7 +24,7 @@ pub fn App() -> impl IntoView {
                         <p class="eyebrow">{PRODUCT_RELEASE_LABEL}</p>
                         <h1>{PRODUCT_NAME}</h1>
                     </div>
-                    <span class="working-name">"Working name — public release pending review"</span>
+                    <span class="release-status">"Open-source local software"</span>
                 </header>
                 <main id="content" class="layout">
                     <section class="notice" aria-labelledby="package-statement">
